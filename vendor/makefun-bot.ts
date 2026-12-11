@@ -389,6 +389,7 @@ export interface PendingOrder {
   readonly order: Order;
   /** Seq and slot of the batch it was decided on. */
   readonly seq: number;
+  /** Slot of the batch it was decided on. */
   readonly decided_slot: number;
 }
 

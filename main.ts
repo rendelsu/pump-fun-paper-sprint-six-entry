@@ -1,11 +1,12 @@
-// Pump.fun paper sprint, six-hour edition: aged-coin mean reversion, a
-// drawdown ladder, and paced filler round trips for the guardrail.
+// Pump.fun paper sprint, six-hour edition: aged-coin mean reversion, an
+// early-momentum path, a drawdown ladder, and paced filler round trips
+// for the guardrail.
 //
 // Fresh mints are a lottery with negative expectancy once the ~1.25%
 // curve fee bites on both sides of a trade. The signal that survived the
 // last two dev windows buys coins that have lived at least ninety minutes,
-// still hold a few SOL of real reserve, sit at least 30% under their own
-// peak price, and show buyers doing at least half of the last five
+// still hold a few SOL of real reserve, sit at least 20% under their own
+// peak price, and show buyers doing at least 40% of the last five
 // minutes of volume. A dip like that bounces often enough to pay the fees.
 // Size stays small, winners get room (+60%), losers are cut (-20% or one
 // hour), and the whole book is throttled by a drawdown ladder: past 8%
@@ -13,11 +14,25 @@
 // 15%, no new main entries at all, so a bad stretch shrinks new risk
 // instead of doubling it.
 //
+// The dev grade of the first version was +0.1188 SOL, but 99% of it came
+// from three runner coins, so the edge was "catch a rare runner", not a
+// spread-out mean reversion. This version broadens it two ways. First,
+// the main dip gate loosens from 30% to 20% and the buy-share gate from
+// half to 40% of five-minute volume, so more coins qualify. Second, a
+// separate early-momentum path buys seasoned-but-young coins (30-90
+// minutes old, 1-10 SOL real reserve) that printed two consecutive
+// up-batches with buyers doing at least 60% of five-minute volume: a
+// small 0.04 SOL position, +40% take profit, -15% stop, 30-minute
+// timeout. Either path alone is small; together they spread wins across
+// more coins instead of waiting for rare deep dips.
+//
 // The 20-coin guardrail is the other half of the job: the main signal
 // alone does not trade twenty distinct coins in six hours, so small
 // 0.011 SOL filler round trips on liquid aged coins are paced to reach
 // 22 round trips by hour five. Each filler costs roughly its round-trip
-// fees; that is the price of staying prize-eligible.
+// fees; that is the price of staying prize-eligible. Early entries buy
+// at least 0.011 SOL too, so a completed early round trip also counts
+// toward the guardrail.
 //
 // Everything here is deterministic: event timestamps and slots only, no
 // clock, no randomness, ties broken by mint address.
@@ -31,14 +46,26 @@ const CAPITAL_SOL = 10;
 const MAIN_AGE_SEC = 5400; // 90 minutes
 const MAIN_REAL_LO = 1; // SOL of real reserve
 const MAIN_REAL_HI = 10; // SOL of real reserve
-const MAIN_DIP = 0.3; // price at least 30% under its peak
-const MAIN_BUY_SHARE = 0.5; // buys at least half of 5-minute volume
+const MAIN_DIP = 0.2; // price at least 20% under its peak
+const MAIN_BUY_SHARE = 0.4; // buys at least 40% of 5-minute volume
 const MAIN_COOLDOWN_SEC = 1800; // 30 minutes after an exit before re-entering the same coin
 const MAIN_SIZE_SOL = 0.08;
 const MAIN_SIZE_HALF_SOL = 0.04;
 const MAIN_TAKE_PROFIT = 0.6;
 const MAIN_STOP = 0.2;
 const MAIN_HOLD_SEC = 3600; // 1 hour
+
+// Early-momentum signal: a second, independent entry path.
+const EARLY_AGE_LO_SEC = 1800; // 30 minutes
+const EARLY_AGE_HI_SEC = 5400; // 90 minutes
+const EARLY_REAL_LO = 1; // SOL of real reserve
+const EARLY_REAL_HI = 10; // SOL of real reserve
+const EARLY_BUY_SHARE = 0.6; // buys at least 60% of 5-minute volume
+const EARLY_SIZE_SOL = 0.04;
+const EARLY_SIZE_HALF_SOL = 0.02;
+const EARLY_TAKE_PROFIT = 0.4;
+const EARLY_STOP = 0.15;
+const EARLY_HOLD_SEC = 1800; // 30 minutes
 
 // Drawdown ladder on running-peak equity (cash + marked positions).
 const LADDER_HALF_DD = 0.08; // past 8%: halve main size
@@ -63,8 +90,8 @@ const WINDOW_SEC = 300; // 5-minute buy/sell volume window
 const SLIPPAGE_BUY_BPS = 2000;
 const SLIPPAGE_SELL_BPS = 5000;
 
-const book = new Map(); // mint -> { firstSeen, peak, price, realSol, lastTrade, complete, window, buyVol, sellVol }
-const entries = new Map(); // mint -> { entryPrice, entryTime, filler }
+const book = new Map(); // mint -> { firstSeen, peak, price, realSol, lastTrade, complete, window, buyVol, sellVol, upStreak, prevBatchPrice }
+const entries = new Map(); // mint -> { entryPrice, entryTime, filler, early }
 const buyPending = new Set();
 const sellPending = new Set();
 const roundTripped = new Set();
@@ -88,6 +115,8 @@ function coinFor(mint, when) {
       window: [],
       buyVol: 0,
       sellVol: 0,
+      upStreak: 0,
+      prevBatchPrice: 0,
     };
     book.set(mint, c);
   }
@@ -127,10 +156,12 @@ function noteFills(batch, now) {
         const tokens = Number(fill.token_amount);
         const spent = Number(fill.quote_lamports);
         if (tokens > 0 && spent > 0) {
+          const id = String(fill.client_id || "");
           entries.set(fill.mint, {
             entryPrice: spent / tokens,
             entryTime: now,
-            filler: String(fill.client_id || "").startsWith("f-"),
+            filler: id.startsWith("f-"),
+            early: id.startsWith("e-"),
           });
           if (spent >= ROUND_TRIP_MIN_SOL * LAMPORTS) boughtEnough.add(fill.mint);
         }
@@ -176,6 +207,28 @@ function noteEvents(batch, now) {
   return touched;
 }
 
+// Track consecutive up-batches per coin from its batch-end price, so the
+// early-momentum path can tell a coin rising twice in a row from one
+// that merely bounced once.
+function noteBatchCloses(touched) {
+  const seen = new Set();
+  for (const mint of touched) {
+    if (seen.has(mint)) continue;
+    seen.add(mint);
+    const c = book.get(mint);
+    if (!c || c.price <= 0) continue;
+    if (c.complete) {
+      c.upStreak = 0;
+      c.prevBatchPrice = c.price;
+      continue;
+    }
+    if (c.prevBatchPrice > 0) {
+      c.upStreak = c.price > c.prevBatchPrice ? c.upStreak + 1 : 0;
+    }
+    c.prevBatchPrice = c.price;
+  }
+}
+
 function equityLamports(state) {
   let total = Number(state.cash);
   for (const [mint, pos] of state.positions) {
@@ -199,9 +252,18 @@ function sellDecisions(state, now) {
     if (!c || !e || c.price <= 0 || e.entryPrice <= 0) continue;
     const ret = c.price / e.entryPrice - 1;
     const held = now - e.entryTime;
-    const done = e.filler
-      ? held >= FILLER_HOLD_SEC || ret >= FILLER_MOVE || ret <= -FILLER_MOVE
-      : ret >= MAIN_TAKE_PROFIT || ret <= -MAIN_STOP || held >= MAIN_HOLD_SEC;
+    // EXIT_EPS: prices are float ratios of u64 reserves, so an exact
+    // +60.000% print computes as 0.5999999999999999 and must not miss
+    // its take-profit by a rounding hair.
+    const EPS = 1e-9;
+    let done;
+    if (e.filler) {
+      done = held >= FILLER_HOLD_SEC || ret >= FILLER_MOVE - EPS || ret <= -FILLER_MOVE + EPS;
+    } else if (e.early) {
+      done = ret >= EARLY_TAKE_PROFIT - EPS || ret <= -EARLY_STOP + EPS || held >= EARLY_HOLD_SEC;
+    } else {
+      done = ret >= MAIN_TAKE_PROFIT - EPS || ret <= -MAIN_STOP + EPS || held >= MAIN_HOLD_SEC;
+    }
     if (!done) continue;
     sellPending.add(mint);
     orders.push({
@@ -242,6 +304,40 @@ function mainDecisions(state, now, touched, dd) {
       quote_lamports: String(Math.floor(size * LAMPORTS)),
       max_slippage_bps: SLIPPAGE_BUY_BPS,
       client_id: nextId("m", mint, now),
+    });
+  }
+  return orders;
+}
+
+function earlyDecisions(state, now, touched, dd) {
+  const orders = [];
+  if (dd > LADDER_HALT_DD) return orders;
+  const sizeSol = dd > LADDER_HALF_DD ? EARLY_SIZE_HALF_SOL : EARLY_SIZE_SOL;
+  const seen = new Set();
+  for (const mint of touched) {
+    if (openSlots(state) - orders.length <= 0) break;
+    if (seen.has(mint) || state.positions.has(mint) || buyPending.has(mint)) continue;
+    seen.add(mint);
+    const c = book.get(mint);
+    if (!c || c.complete || c.price <= 0 || c.peak <= 0) continue;
+    const age = now - c.firstSeen;
+    if (age < EARLY_AGE_LO_SEC || age >= EARLY_AGE_HI_SEC) continue;
+    const exited = lastExit.get(mint);
+    if (exited !== undefined && now - exited < MAIN_COOLDOWN_SEC) continue;
+    if (c.realSol < EARLY_REAL_LO || c.realSol > EARLY_REAL_HI) continue;
+    if (c.upStreak < 2) continue;
+    dropOld(c, now);
+    const vol = c.buyVol + c.sellVol;
+    if (vol <= 0 || c.buyVol / vol < EARLY_BUY_SHARE) continue;
+    const size = Math.min(sizeSol, c.realSol * 0.0098);
+    if (size < FILLER_SOL) continue;
+    buyPending.add(mint);
+    orders.push({
+      side: "buy",
+      mint,
+      quote_lamports: String(Math.floor(size * LAMPORTS)),
+      max_slippage_bps: SLIPPAGE_BUY_BPS,
+      client_id: nextId("e", mint, now),
     });
   }
   return orders;
@@ -290,11 +386,13 @@ await runBot({
     const now = batchTime(batch);
     noteFills(batch, now);
     const touched = noteEvents(batch, now);
+    noteBatchCloses(touched);
     const equity = equityLamports(state);
     if (equity > peakEquityLamports) peakEquityLamports = equity;
     const dd = peakEquityLamports > 0 ? (peakEquityLamports - equity) / peakEquityLamports : 0;
     const orders = sellDecisions(state, now);
     for (const order of mainDecisions(state, now, touched, dd)) orders.push(order);
+    for (const order of earlyDecisions(state, now, touched, dd)) orders.push(order);
     const filler = fillerDecision(state, now, dd);
     if (filler) orders.push(filler);
     return orders.slice(0, MAX_ORDERS);
